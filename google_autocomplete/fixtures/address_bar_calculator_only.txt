@@ -1,0 +1,2 @@
+)]}'
+["sqrt(16)",["= 4"],["Calculator"],[],{"google:verbatimrelevance":1300,"google:clientdata":{"tlw":false,"bpc":false},"google:suggesttype":["CALCULATOR"],"google:suggestrelevance":[1250]}]

@@ -1,0 +1,11 @@
+services:
+  google-autocomplete-scraper:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      - PORT=8000
+      # Optional: your own connection is all it takes, so leave this unset.
+      # Set a proxy only if your IP ever gets blocked.
+      # - GOOGLE_AUTOCOMPLETE_PROXY=http://user:pass@host:port
