@@ -25,3 +25,7 @@ GOOGLE_AUTOCOMPLETE_TRENDING_MAX_CALLS = 8       # at most this many trending ca
 GOOGLE_AUTOCOMPLETE_WORKERS = 24                 # how many calls of one answer run side by side
 MAX_RETRIES = 3                                  # tries per call before giving up
 RETRY_BACKOFF = 2                                # seconds before the next try, multiplied by the number of tries made
+
+
+# ---- added by the sync: defaults for a direct run ----
+GOOGLE_AUTOCOMPLETE_FALLBACK_EXITS = ()

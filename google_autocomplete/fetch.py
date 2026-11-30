@@ -1,9 +1,16 @@
 """Google autocomplete transport: plain curl_cffi with chrome TLS on the
 suggestion calls Google's own search boxes make. No browser, no login, no
 cookie and no token: every call answers a fresh visitor. One session per
-request thread on the exit config.GOOGLE_AUTOCOMPLETE_EXIT names (the
-server's own IP in production); a retryable failure drops the session, so
-the retry rides a fresh connection.
+request thread and exit; a retryable failure drops the session, so the retry
+rides a fresh connection.
+
+The calls leave through config.GOOGLE_AUTOCOMPLETE_EXIT (the server's own IP
+in production). One that Google refuses there goes out again at once through
+the next of config.GOOGLE_AUTOCOMPLETE_FALLBACK_EXITS (the gateway). Once the
+gateway brought its answer, every call of the process goes there for that
+exit's seconds, the rest of a keyword run included. Then ONE call tries the
+configured exit again, and the others follow it back when it is answered. A
+call that every exit refuses moves nothing: there the exit is not the cause.
 
 The calls, each sent as its page sends it (read from the pages on
 2026-11-27; the headers are the page's own):
@@ -45,10 +52,13 @@ call, so one caller's typing never colours the next caller's answer.
 Failure taxonomy (scraper_errors, mapped to HTTP by route_glue):
   GoogleAutocompleteUpstreamError  transport failure / 5xx / unexpected body   retryable
   GoogleAutocompleteBlocked        403 / 429 / a redirect to the check page /
-                                   a page where suggestions were expected       retryable
+                                   a page where suggestions were expected:
+                                   a refusal, the only failure that moves a
+                                   call to the next exit                        retryable
   GoogleAutocompleteBadRequest     the site rejected the query (400)           never retried
 """
 import threading
+import time
 from urllib.parse import quote, quote_plus, urlencode
 
 import config
@@ -134,25 +144,104 @@ class GoogleAutocompleteBadRequest(BadRequest):
 
 # ---- sessions ------------------------------------------------------------------------
 
-# One curl session per request thread (a curl handle must not be shared
-# across threads). The calls are stateless: no cookie or token is carried.
+# One curl session per request thread and exit (a curl handle must not be
+# shared across threads). The calls are stateless: no cookie or token is carried.
 _local = threading.local()
+SESSIONS_PER_THREAD = 2         # the configured exit's and the one of the exit behind it
 
 
-def _session():
-    return sessions.thread_session(
-        _local, lambda: egress.exit_session(config.GOOGLE_AUTOCOMPLETE_EXIT, impersonate=IMPERSONATE))
+def _session(exit):
+    return sessions.keyed(sessions.thread_store(_local), exit,
+                          lambda: egress.exit_session(exit, impersonate=IMPERSONATE), SESSIONS_PER_THREAD)
 
 
-def _drop_session():
-    """Close the thread's session so the retry rides a fresh connection / exit."""
-    sessions.drop(_local)
+def _drop_session(exit):
+    """Close the thread's session on the exit so the retry rides a fresh connection / exit."""
+    sessions.drop_keyed(sessions.thread_store(_local), exit)
 
 
-def _retrying(fn):
-    """fn() under the shared retry policy: only GoogleAutocompleteUpstreamError
-    (Blocked included) is retried; BadRequest surfaces at once."""
-    return retry.run(fn, config, GoogleAutocompleteUpstreamError, lambda e: _drop_session())
+# ---- exits ---------------------------------------------------------------------------
+
+# Google refuses an address, not a thread, so the exit the calls leave through is
+# one thing for the whole process. Step 0 is config.GOOGLE_AUTOCOMPLETE_EXIT, step n
+# the nth of config.GOOGLE_AUTOCOMPLETE_FALLBACK_EXITS.
+_exit_lock = threading.Lock()
+_held_step = 0                  # the step the calls start on, until _held_until
+_held_until = 0.0
+_now = time.monotonic
+
+
+def _exits():
+    """[(exit, seconds)]: the configured exit, then the ones behind it in order,
+    each with the seconds the calls stay on it."""
+    return [(config.GOOGLE_AUTOCOMPLETE_EXIT, 0), *config.GOOGLE_AUTOCOMPLETE_FALLBACK_EXITS]
+
+
+def _first_step(exits):
+    """(the step a call starts on, is it the one call that tries step 0 again).
+    While the held exit's seconds run, that exit. After them one call goes back
+    to step 0; the others stay until it is answered, or for a call's length
+    when it never is."""
+    global _held_until
+    with _exit_lock:
+        if not 0 < _held_step < len(exits):
+            return 0, False
+        now = _now()
+        if now < _held_until:
+            return _held_step, False
+        _held_until = now + TIMEOUT
+        return 0, True
+
+
+def _hold(exits, step, is_probe):
+    """Every call goes to `step` for its seconds: it answered a call that the
+    exit before it refused."""
+    global _held_step, _held_until
+    exit, seconds = exits[step]
+    with _exit_lock:
+        is_known = _held_step == step and _now() < _held_until and not is_probe
+        _held_step, _held_until = step, _now() + seconds
+    if not is_known:                # one line per hold, not one per refused call
+        print(f"google-autocomplete: exit {exits[step - 1][0]!r} refused, calls on {exit!r} for {seconds} s")
+
+
+def _release(exits):
+    """Step 0 answers again: every call goes back to it."""
+    global _held_step
+    with _exit_lock:
+        _held_step = 0
+    print(f"google-autocomplete: exit {exits[0][0]!r} answers again")
+
+
+class _Call:
+    """One call on its way: the exit it rides and, as retry.run reads it, its
+    retry policy. config.MAX_RETRIES tries in all, on however many exits;
+    config.RETRY_BACKOFF between two of them, no pause before a try that leaves
+    through another exit."""
+
+    def __init__(self):
+        self.exits = _exits()
+        self.step, self.is_probe = _first_step(self.exits)
+        self.was_refused = False
+        self.MAX_RETRIES, self.RETRY_BACKOFF = config.MAX_RETRIES, config.RETRY_BACKOFF
+
+    @property
+    def exit(self):
+        return self.exits[self.step][0]
+
+    def failed(self, error):
+        """Drop the session; a refusal moves the call to the next exit, when there is one."""
+        _drop_session(self.exit)
+        moves = isinstance(error, GoogleAutocompleteBlocked) and self.step + 1 < len(self.exits)
+        self.RETRY_BACKOFF = 0 if moves else config.RETRY_BACKOFF
+        if moves:
+            self.step, self.was_refused = self.step + 1, True
+
+    def answered(self):
+        if self.was_refused:
+            _hold(self.exits, self.step, self.is_probe)
+        elif self.is_probe:
+            _release(self.exits)
 
 
 def _forget_cookies(sess):
@@ -180,9 +269,12 @@ def _classify(resp, label):
 
 
 def _get(url, headers, label):
-    """GET -> the decoded suggestion answer."""
+    """GET -> the decoded suggestion answer. Only GoogleAutocompleteUpstreamError
+    (Blocked included) is tried again; BadRequest surfaces at once."""
+    call = _Call()
+
     def once():
-        sess = _session()
+        sess = _session(call.exit)
         try:
             resp = sess.get(url, headers=headers, timeout=TIMEOUT, allow_redirects=False)
         except Exception as e:
@@ -194,7 +286,10 @@ def _get(url, headers, label):
             return parsers.unwrap(resp.text)
         except parsers.NotSuggestions as e:
             raise GoogleAutocompleteBlocked(f"{label}: {e}")
-    return _retrying(once)
+
+    answer = retry.run(once, call, GoogleAutocompleteUpstreamError, call.failed)
+    call.answered()
+    return answer
 
 
 def _link(base, params):

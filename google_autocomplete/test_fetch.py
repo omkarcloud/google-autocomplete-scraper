@@ -1,6 +1,7 @@
 """Offline tests for the Google autocomplete transport: the links each call
-is sent to, how an answer is classified, and what a retry does. No network:
-the thread's session is replaced by a recorder.
+is sent to, how an answer is classified, and what a retry does on one exit
+(test_exits.py: what it does when there is one behind it). No network: the
+thread's session is replaced by a recorder.
 
     python -m pytest google_autocomplete/test_fetch.py -q
 """
@@ -54,8 +55,9 @@ class Recorder:
 def session(monkeypatch):
     recorder = Recorder()
     dropped = []
-    monkeypatch.setattr(fetch, "_session", lambda: recorder)
-    monkeypatch.setattr(fetch, "_drop_session", lambda: dropped.append(1))
+    monkeypatch.setattr(fetch, "_session", lambda exit: recorder)
+    monkeypatch.setattr(fetch, "_drop_session", lambda exit: dropped.append(exit))
+    monkeypatch.setattr(config, "GOOGLE_AUTOCOMPLETE_FALLBACK_EXITS", ())
     monkeypatch.setattr(config, "RETRY_BACKOFF", 0)
     recorder.dropped = dropped
     return recorder
